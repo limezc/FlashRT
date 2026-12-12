@@ -22,7 +22,10 @@ No GPU, checkpoint or kernel build is needed. What this file protects:
     the context forward caches 4 GEMMs + 2 RMS norms per layer;
   * the frontend checkpoint gate accepts the AgiBot Apache-2.0 deploy
     contract and refuses the non-commercial DROID checkpoint (and any
-    config drift) before any weight is read.
+    config drift) before any weight is read;
+  * conditioning memoization: partial context K/V staging, prompt-cache
+    hit/invalidation on exact token equality, raw-register copies, and
+    calibrate walking the full AR cycle so all graphs are captured.
 """
 
 from __future__ import annotations
@@ -455,3 +458,78 @@ def test_gate_refuses_config_drift(path, value):
     with pytest.raises(ValueError):
         DreamzeroTorchFrontendRtxSm90._validate_checkpoint(
             cfg, _agibot_metadata())
+
+
+# ── conditioning memoization (latency optimization, bit-identical) ───
+
+
+def test_context_forward_parts_stage_only_changed_input():
+    fvk, gemm, bufs, w, attn = _stub_dicts()
+    dreamzero_context_forward(fvk, gemm, bufs, w, attn, branch=0, stream=0,
+                              do_txt=True, do_img=False)
+    assert len(gemm.calls) == 2 * NL          # txt K/V only
+    assert [n for n, _ in fvk.calls] == ["rms_norm"] * NL
+    fvk, gemm, bufs, w, attn = _stub_dicts()
+    dreamzero_context_forward(fvk, gemm, bufs, w, attn, branch=1, stream=0,
+                              do_txt=False, do_img=True)
+    assert len(gemm.calls) == 2 * NL          # img K/V only
+    assert [n for n, _ in fvk.calls] == ["rms_norm"] * NL
+    fvk, gemm, bufs, w, attn = _stub_dicts()
+    dreamzero_context_forward(fvk, gemm, bufs, w, attn, branch=0, stream=0,
+                              do_txt=False, do_img=False)
+    assert gemm.calls == [] and fvk.calls == []
+
+
+def _bare_frontend():
+    from flash_rt.frontends.torch.dreamzero_sm90 import (
+        DreamzeroTorchFrontendRtxSm90,
+    )
+    return object.__new__(DreamzeroTorchFrontendRtxSm90)
+
+
+def test_prompt_cache_reuses_identical_tokens_and_invalidates_on_change():
+    fe = _bare_frontend()
+    fe._prompt_cache = None
+    calls = []
+
+    def enc(ids, mask):
+        calls.append((ids, mask))
+        return torch.zeros(4)
+
+    fe._encode_prompt = enc
+    t = torch.tensor([[1, 2, 3]])
+    m = torch.ones(1, 3, dtype=torch.long)
+    n = torch.tensor([[4, 5]])
+    nm = torch.ones(1, 2, dtype=torch.long)
+    e1 = fe._get_prompt_embs(t, m, n, nm)
+    assert len(calls) == 2
+    e2 = fe._get_prompt_embs(t.clone(), m.clone(), n.clone(), nm.clone())
+    assert len(calls) == 2                    # equal tokens -> memo hit
+    assert e2 is e1
+    t2 = torch.tensor([[1, 2, 9]])
+    fe._get_prompt_embs(t2, m, n, nm)
+    assert len(calls) == 4                    # changed token -> re-encode
+
+
+def test_stage_register_copies_raw_encoder_rows():
+    fe = _bare_frontend()
+    fe._x = torch.zeros(QT, DIM)
+    a_reg = torch.full((ACT, DIM), 2.0)
+    s_reg = torch.full((ST, DIM), 3.0)
+    fe._stage_register(a_reg, s_reg, VT)
+    assert torch.equal(fe._x[VT:VT + ACT], a_reg)
+    assert torch.equal(fe._x[VT + ACT:VT + REG], s_reg)
+    assert fe._x[:VT].abs().sum().item() == 0.0
+
+
+def test_calibrate_walks_full_ar_cycle_in_graph_mode():
+    fe = _bare_frontend()
+    fe.use_cuda_graph = True
+    seen = []
+    fe.infer = lambda obs: seen.append(obs) or {"actions": None}
+    fe.calibrate({"o": 1})
+    assert len(seen) == 4                     # start frames 1/3/5/7
+    fe.use_cuda_graph = False
+    seen.clear()
+    fe.calibrate({"o": 1})
+    assert len(seen) == 1

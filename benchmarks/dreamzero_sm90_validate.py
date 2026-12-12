@@ -353,7 +353,11 @@ def latency(ckpt: str, tokenizer: str, n: int = 20) -> dict:
 
     def phase(label):
         reset_ar(fe)
-        fe.infer(dict(obs))             # warm the AR position under test
+        # Warm a FULL AR cycle (start frames 1/3/5/7): a single warm-up call
+        # only captures the position-1 graphs, so the first measured cycle
+        # would otherwise pay ~1 s of lazy graph capture per new position.
+        for _ in range(4):
+            fe.infer(dict(obs))
         torch.cuda.synchronize()
         torch.cuda.reset_peak_memory_stats()
         rows = []

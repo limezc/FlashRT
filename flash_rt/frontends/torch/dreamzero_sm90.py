@@ -25,7 +25,10 @@ Scope split:
   umT5-xxl text encode, CLIP image encode, Wan2.1 VAE encode, and the
   FlowUniPCMultistepScheduler. All component weights (umT5 / CLIP / VAE)
   are loaded from the SAME AgiBot shards — the upstream Wan-AI component
-  download is bypassed entirely;
+  download is bypassed entirely. Conditioning that is bit-identical across
+  calls is memoized, not recomputed: umT5 embeddings on exact token
+  equality, per-branch cross-attn K/V on source-embedding identity (text
+  survives AR resets; CLIP K/V re-stage on every reset);
 * FlashRT owns the hot loop: the causal KV-cache self-attention (ONE
   unmasked FA2 call per layer over [cached video, new video, register]),
   both I2V cross-attentions (text 512 + CLIP 257, summed), adaLN FFNs,
@@ -239,6 +242,13 @@ class DreamzeroTorchFrontendRtxSm90:
         self._clip_feas: Optional[torch.Tensor] = None
         self._ys: Optional[torch.Tensor] = None
         self._first_latent: Optional[torch.Tensor] = None
+        # Conditioning memoization (bit-identical reuse, no recompute):
+        # umT5 embeddings keyed by the exact token tensors; per-branch
+        # cross-attn K/V keyed by the identity of their source embedding
+        # (text constant per language, CLIP re-encoded on every AR reset).
+        self._prompt_cache: Optional[tuple] = None
+        self._ctx_txt_src: list = [None, None]
+        self._ctx_img_src: list = [None, None]
 
         t0 = time.perf_counter()
         config = json.loads((self.checkpoint_dir / "config.json").read_text())
@@ -492,29 +502,69 @@ class DreamzeroTorchFrontendRtxSm90:
             emb[:, v:] = 0
         return emb[0]                                   # (512, 4096)
 
+    def _get_prompt_embs(self, text, text_mask, text_neg, text_neg_mask) -> list:
+        """umT5 encode both prompts, memoized on exact token equality.
+
+        The language instruction is constant within an episode (and usually
+        across episodes); re-encoding identical tokens is pure waste. The
+        cached embeddings are the very tensors a fresh encode would return.
+        """
+        c = self._prompt_cache
+        if (c is not None and torch.equal(text, c[0])
+                and torch.equal(text_mask, c[1])
+                and torch.equal(text_neg, c[2])
+                and torch.equal(text_neg_mask, c[3])):
+            return c[4]
+        embs = [self._encode_prompt(text, text_mask),
+                self._encode_prompt(text_neg, text_neg_mask)]
+        self._prompt_cache = (text, text_mask, text_neg, text_neg_mask, embs)
+        return embs
+
     @torch.no_grad()
     def _stage_context(self, prompt_embs: list) -> None:
-        """Text/img MLPs + per-layer cross K/V for both CFG branches."""
+        """Text/img MLPs + per-layer cross K/V for both CFG branches.
+
+        Only the part whose source embedding changed is re-staged: text
+        K/V survive AR resets (same language), CLIP K/V are re-staged on
+        every reset (new first frame). Unchanged slabs keep their previous
+        contents, which are bit-identical to a fresh recompute.
+        """
         stream = torch.cuda.current_stream(self.device).cuda_stream
         for branch, emb in enumerate(prompt_embs):
-            ctx = emb.to(self.device, _BF16)
-            txt = F.linear(F.gelu(F.linear(ctx, self._txt1_w, self._txt1_b),
-                                  approximate="tanh"), self._txt2_w, self._txt2_b)
-            self._ctx_txt[branch].copy_(txt)
-            clip = self._clip_feas[0].to(self.device, _BF16)
-            img = F.layer_norm(clip, (1280,), self._imgproj0_w, self._imgproj0_b)
-            img = F.linear(img, self._imgproj1_w, self._imgproj1_b)
-            img = F.gelu(img)                            # erf (upstream GELU())
-            img = F.linear(img, self._imgproj3_w, self._imgproj3_b)
-            img = F.layer_norm(img, (DIM,), self._imgproj4_w, self._imgproj4_b)
-            self._ctx_img[branch].copy_(img)
+            do_txt = self._ctx_txt_src[branch] is not emb
+            do_img = self._ctx_img_src[branch] is not self._clip_feas
+            if not (do_txt or do_img):
+                continue
+            if do_txt:
+                ctx = emb.to(self.device, _BF16)
+                txt = F.linear(F.gelu(F.linear(ctx, self._txt1_w, self._txt1_b),
+                                      approximate="tanh"), self._txt2_w, self._txt2_b)
+                self._ctx_txt[branch].copy_(txt)
+            if do_img:
+                clip = self._clip_feas[0].to(self.device, _BF16)
+                img = F.layer_norm(clip, (1280,), self._imgproj0_w, self._imgproj0_b)
+                img = F.linear(img, self._imgproj1_w, self._imgproj1_b)
+                img = F.gelu(img)                        # erf (upstream GELU())
+                img = F.linear(img, self._imgproj3_w, self._imgproj3_b)
+                img = F.layer_norm(img, (DIM,), self._imgproj4_w, self._imgproj4_b)
+                self._ctx_img[branch].copy_(img)
             dreamzero_context_forward(
                 self._fvk, self._gemm, self._ctx_bufs(branch), self._w,
-                self.attn, branch=branch, stream=stream)
+                self.attn, branch=branch, stream=stream,
+                do_txt=do_txt, do_img=do_img)
+            if do_txt:
+                self._ctx_txt_src[branch] = emb
+            if do_img:
+                self._ctx_img_src[branch] = self._clip_feas
 
     def _stage_constants(self, video_t: float, action_t: float,
                          start_frame: int, vid_rows: int, reg_rows: int) -> None:
         """Modulation / head / RoPE constants for one forward (eager)."""
+        self._stage_modulation(video_t, action_t)
+        self._stage_rope(start_frame, vid_rows, reg_rows)
+
+    def _stage_modulation(self, video_t: float, action_t: float) -> None:
+        """Timestep-dependent adaLN / head constants (per DiT step)."""
         from groot.vla.model.dreamzero.modules.wan2_1_submodule import (
             sinusoidal_embedding_1d,
         )
@@ -528,7 +578,13 @@ class DreamzeroTorchFrontendRtxSm90:
                          self._tproj_b).view(3, 6, DIM)
         self._mod.copy_(self._mod_base.unsqueeze(1) + t_mod.unsqueeze(0))
         self._head_ss.copy_(self._head_mod.view(2, DIM) + e[0])
-        # RoPE table: video 3D freqs at start_frame, then register 1D.
+
+    def _stage_rope(self, start_frame: int, vid_rows: int,
+                    reg_rows: int) -> None:
+        """RoPE tables: depend only on the AR position, not the timestep.
+
+        Staged once per prefill / denoise loop instead of per DiT step.
+        """
         f = vid_rows // FT
         f_f, h_f, w_f = self._freqs
         freqs = torch.cat(
@@ -544,9 +600,9 @@ class DreamzeroTorchFrontendRtxSm90:
         self._rope_re[:vid_rows + reg_rows].copy_(freqs.real.to(_FP32))
         self._rope_im[:vid_rows + reg_rows].copy_(freqs.imag.to(_FP32))
 
-    def _stage_register(self, action: torch.Tensor, state: torch.Tensor,
-                        action_t: float, vid_rows: int) -> None:
-        """Action/state encoders -> register rows of the residual slab."""
+    def _encode_action(self, action: torch.Tensor,
+                       action_t: float) -> torch.Tensor:
+        """Action encoder (upstream op order) -> (48, 5120) register rows."""
         from groot.vla.model.n1_5.modules.action_encoder import (
             SinusoidalPositionalEncoding,
         )
@@ -557,10 +613,24 @@ class DreamzeroTorchFrontendRtxSm90:
         h = torch.cat([a_emb, tau], dim=-1)
         h = F.linear(h, self._ae2_w, self._ae2_b)
         h = h * torch.sigmoid(h)                          # swish
-        a_reg = F.linear(h, self._ae3_w, self._ae3_b)
+        return F.linear(h, self._ae3_w, self._ae3_b)
+
+    def _encode_state(self, state: torch.Tensor) -> torch.Tensor:
+        """State encoder -> (1, 5120); state is constant within a call."""
         s = F.linear(state, self._st1_w, self._st1_b)
         s = F.relu(s)
-        s_reg = F.linear(s, self._st2_w, self._st2_b)
+        return F.linear(s, self._st2_w, self._st2_b)
+
+    def _stage_register(self, a_reg: torch.Tensor, s_reg: torch.Tensor,
+                        vid_rows: int) -> None:
+        """Copy raw register rows into the residual slab before a branch.
+
+        Each branch's forward transforms the register rows in place, so
+        both branches must start from the RAW encoder output (upstream
+        re-encodes inside every ``_forward_inference``). The encoders are
+        deterministic, so one encode + two copies is bit-identical to
+        encoding per branch.
+        """
         self._x[vid_rows:vid_rows + ACT].copy_(a_reg)
         self._x[vid_rows + ACT:vid_rows + REG].copy_(s_reg)
 
@@ -636,8 +706,17 @@ class DreamzeroTorchFrontendRtxSm90:
 
     @torch.no_grad()
     def calibrate(self, observation: dict) -> dict:
-        """Warm the kernels and capture the graphs: one full infer()."""
-        return self.infer(observation)
+        """Warm the kernels and capture ALL graphs: one full AR cycle.
+
+        Four infers walk start frames 1/3/5/7, so every position/branch
+        graph is captured here instead of stalling the first real call at
+        each position (~1 s per lazy capture). Returns the last output.
+        """
+        out = self.infer(observation)
+        if self.use_cuda_graph:
+            for _ in range(3):
+                out = self.infer(observation)
+        return out
 
     @torch.no_grad()
     def infer(self, observation: dict, *, seed: Optional[int] = None,
@@ -685,8 +764,8 @@ class DreamzeroTorchFrontendRtxSm90:
             self.current_start_frame = 0
         start = self.current_start_frame
 
-        prompt_embs = [self._encode_prompt(text, text_mask),
-                       self._encode_prompt(text_neg, text_neg_mask)]
+        prompt_embs = self._get_prompt_embs(text, text_mask, text_neg,
+                                            text_neg_mask)
         _, _, num_frames, height, width = videos.shape
         image = (videos[:, :, -1:] if num_frames in (4, 9)
                  else videos[:, :, :1]).transpose(1, 2)
@@ -743,6 +822,10 @@ class DreamzeroTorchFrontendRtxSm90:
                               shift=self.sigma_shift)
         sched_a.set_timesteps(self.num_inference_steps, device=self.device,
                               shift=self.sigma_shift)
+        # One host sync for the whole schedule instead of a device sync per
+        # float(timesteps[index]) inside the loop (32 per call).
+        ts_v = sched_v.timesteps.tolist()
+        ts_a = sched_a.timesteps.tolist()
         noisy = _latent_to_tokens(noise_obs)              # (1,1760,64)
         noisy_a = noise_action                            # (1,48,32)
         self._ensure_graphs(_ar_cache_rows(start))
@@ -750,23 +833,28 @@ class DreamzeroTorchFrontendRtxSm90:
         y = self._ys[:, :, start:start + 2] if start + 2 <= self._ys.shape[2] \
             else self._ys[:, :, -2:]
         self._y_tok.copy_(_latent_to_tokens(y)[0])
+        # RoPE depends only on the AR position; stage it once for the loop.
+        self._stage_rope(start, VT, REG)
+        # The state register is constant within a call: encode it once.
+        s_reg = self._encode_state(state[0])
         prev = None
         mask = _DIT_STEP_MASK if self.num_inference_steps == 16 else \
             [True] * self.num_inference_steps
         for index in range(self.num_inference_steps):
-            vt = float(sched_v.timesteps[index])
-            at = float(sched_a.timesteps[index])
+            vt = ts_v[index]
+            at = ts_a[index]
             if mask[index]:
                 self._x_tok.copy_(noisy[0])
-                self._stage_constants(vt, at, start, VT, REG)
+                self._stage_modulation(vt, at)
                 # The action/state register rows live in the shared ``_x``
                 # residual slab, and each branch's forward overwrites them
                 # in place (the transformer transforms the register too).
                 # Upstream re-encodes the register inside every
                 # ``_forward_inference`` call, so each CFG branch sees the
                 # RAW encoder output; re-stage it before every branch.
+                a_reg = self._encode_action(noisy_a[0], at)
                 for branch in (0, 1):
-                    self._stage_register(noisy_a[0], state[0], at, VT)
+                    self._stage_register(a_reg, s_reg, VT)
                     self._run_forward(VT, _ar_cache_rows(start), REG, branch,
                                       graph=graphs[branch] if graphs else None)
                 cond_v = self._vel_v[0].unsqueeze(0)

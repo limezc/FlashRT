@@ -66,28 +66,34 @@ _FFROW = FF * 2
 
 def dreamzero_context_forward(
     fvk, gemm, bufs, w, attn, *, branch: int, stream: int = 0,
+    do_txt: bool = True, do_img: bool = True,
 ) -> None:
     """Compute per-layer cross-attention K/V for one CFG branch.
 
-    Runs ONCE per call (eager): the context (text embedding + CLIP
-    embedding) is constant across all prefills and denoise steps, so
-    K/V are cached in the backend's per-layer per-branch slabs.
-    ``bufs`` supplies ``ctx_txt`` (512, 5120) and ``ctx_img``
-    (257, 5120) — the text-embedding / img_emb MLP outputs.
+    Runs when the conditioning changes (eager): the context (text
+    embedding + CLIP embedding) is constant across all prefills and
+    denoise steps, so K/V are cached in the backend's per-layer
+    per-branch slabs. ``bufs`` supplies ``ctx_txt`` (512, 5120) and
+    ``ctx_img`` (257, 5120) — the text-embedding / img_emb MLP outputs.
+    ``do_txt`` / ``do_img`` re-stage only the part whose input changed
+    (text is constant per language; CLIP changes on every AR reset).
     """
     for li in range(attn.num_layers):
-        pt = attn.get_slot_ptrs("dz_cross_txt", li, branch=branch)
-        pi = attn.get_slot_ptrs("dz_cross_img", li, branch=branch)
-        gemm.bf16_nt_bias(bufs["ctx_txt"], w["ca_k_w"][li], pt["K"],
-                          w["ca_k_b"][li], TXT, DIM, DIM, stream)
-        fvk.rms_norm(pt["K"], w["ca_nk"][li], pt["K"], TXT, DIM, EPS, stream)
-        gemm.bf16_nt_bias(bufs["ctx_txt"], w["ca_v_w"][li], pt["V"],
-                          w["ca_v_b"][li], TXT, DIM, DIM, stream)
-        gemm.bf16_nt_bias(bufs["ctx_img"], w["ca_k_img_w"][li], pi["K"],
-                          w["ca_k_img_b"][li], IMG, DIM, DIM, stream)
-        fvk.rms_norm(pi["K"], w["ca_nk_img"][li], pi["K"], IMG, DIM, EPS, stream)
-        gemm.bf16_nt_bias(bufs["ctx_img"], w["ca_v_img_w"][li], pi["V"],
-                          w["ca_v_img_b"][li], IMG, DIM, DIM, stream)
+        if do_txt:
+            pt = attn.get_slot_ptrs("dz_cross_txt", li, branch=branch)
+            gemm.bf16_nt_bias(bufs["ctx_txt"], w["ca_k_w"][li], pt["K"],
+                              w["ca_k_b"][li], TXT, DIM, DIM, stream)
+            fvk.rms_norm(pt["K"], w["ca_nk"][li], pt["K"], TXT, DIM, EPS, stream)
+            gemm.bf16_nt_bias(bufs["ctx_txt"], w["ca_v_w"][li], pt["V"],
+                              w["ca_v_b"][li], TXT, DIM, DIM, stream)
+        if do_img:
+            pi = attn.get_slot_ptrs("dz_cross_img", li, branch=branch)
+            gemm.bf16_nt_bias(bufs["ctx_img"], w["ca_k_img_w"][li], pi["K"],
+                              w["ca_k_img_b"][li], IMG, DIM, DIM, stream)
+            fvk.rms_norm(pi["K"], w["ca_nk_img"][li], pi["K"], IMG, DIM, EPS,
+                         stream)
+            gemm.bf16_nt_bias(bufs["ctx_img"], w["ca_v_img_w"][li], pi["V"],
+                              w["ca_v_img_b"][li], IMG, DIM, DIM, stream)
 
 
 def dreamzero_step_forward(

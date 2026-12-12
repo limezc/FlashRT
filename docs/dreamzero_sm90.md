@@ -94,14 +94,18 @@ actions = out["actions"]                  # (48, 32) normalized action chunk
 
 `infer(seed=...)` overrides the noise seed (default 1140);
 `use_cuda_graph=False` runs the identical pointer pipeline eagerly.
-`calibrate(observation)` warms the kernels and captures the graphs.
-Graphs are keyed by AR cache position (880/2640/4400/6160 rows) and
-captured lazily on first use; prefills always run eagerly. The frontend
-carries AR state across calls (start frame, KV cache, CLIP features,
-first-frame latents) exactly like the upstream policy head; a language
-change, a 1-frame window, or reaching local_attn_size 9 resets it. A
-single frontend owns mutable buffers and does not support concurrent
-requests.
+`calibrate(observation)` warms the kernels and captures ALL graphs by
+walking one full AR cycle (4 infers, start frames 1/3/5/7). Graphs are
+keyed by AR cache position (880/2640/4400/6160 rows) and captured
+lazily on first use if not calibrated; prefills always run eagerly.
+The frontend carries AR state across calls (start frame, KV cache,
+CLIP features, first-frame latents) exactly like the upstream policy
+head; a language change, a 1-frame window, or reaching local_attn_size
+9 resets it. Bit-identical conditioning is memoized across calls: umT5
+prompt embeddings on exact token equality, and per-branch cross-attn
+K/V on source-embedding identity (text K/V survive AR resets; CLIP K/V
+re-stage on every reset). A single frontend owns mutable buffers and
+does not support concurrent requests.
 
 ## What the binding lowers
 
@@ -114,8 +118,9 @@ cache. The blockwise-causal masks apply only in training / no-cache
 paths. Two I2V cross-attentions (`dz_cross_txt` 512, `dz_cross_img`
 257) are summed before the o projection (upstream
 `WanI2VCrossAttention`); their K/V are cached per layer per branch by
-an eager context forward (4 GEMMs + 2 RMS norms per layer) once per
-`infer()`.
+an eager context forward (4 GEMMs + 2 RMS norms per layer), re-run
+only when the source conditioning changes (text: per language; CLIP:
+per AR reset).
 
 Video state lives in the head's token layout: `(f h w)` tokens of 64
 features in `(ph, pw, c)` order — the exact inverse of upstream
