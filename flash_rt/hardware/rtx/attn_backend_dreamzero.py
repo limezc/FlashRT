@@ -32,8 +32,16 @@ Self-attn Q/O and cross Q/O/O2 are shared across layers and branches
 per-layer per-branch, computed once per call by
 ``dreamzero_context_forward``.
 
-All sites: MHA 40 heads x 128, non-causal, scale 128**-0.5, vendored
-FA2 ``fwd_bf16``. Cache semantics adapted from DreamZero (Apache-2.0)
+All sites: MHA 40 heads x 128, non-causal, scale 128**-0.5. Attention
+runs on cuDNN's Hopper-native SDPA by default: the vendored FA2
+instantiations are sm80-ISA kernels and plateau near 400 TFLOPS on H100,
+while cuDNN sustains ~700 at the deploy shapes. The vendored FA2
+``fwd_bf16`` remains as the fallback when cuDNN SDPA is unavailable;
+``FLASH_RT_DREAMZERO_ATTN=auto|cudnn|fa2`` overrides the choice (``auto``
+probes cuDNN once at construction). cuDNN sums in a different order than
+FA2 (per-op cosine ~0.999995); the end-to-end deltas vs the upstream
+reference are quantified in the frontend docstring. Cache semantics
+adapted from DreamZero (Apache-2.0)
 ``groot/vla/model/dreamzero/modules/wan_video_dit_action_casual_chunk.py``
 (``CausalWanSelfAttention`` kv_cache branch).
 """
@@ -41,8 +49,11 @@ FA2 ``fwd_bf16``. Cache semantics adapted from DreamZero (Apache-2.0)
 from __future__ import annotations
 
 import logging
+import os
 
 import torch
+import torch.nn.functional as F
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from flash_rt.hardware.backend import AttentionBackendBase, AttentionSpec
 
@@ -53,6 +64,15 @@ SITE_CTXT = "dz_cross_txt"
 SITE_CIMG = "dz_cross_img"
 
 _BF16 = torch.bfloat16
+
+
+def _resolve_attn_mode(env: str | None) -> str:
+    mode = (env or "auto").lower()
+    if mode not in ("auto", "cudnn", "fa2"):
+        raise ValueError(
+            "FLASH_RT_DREAMZERO_ATTN must be auto, cudnn or fa2, "
+            f"got {env!r}")
+    return mode
 
 
 def make_dreamzero_attention_spec(
@@ -80,11 +100,12 @@ def make_dreamzero_attention_spec(
 
 
 class DreamzeroAttnBackend(AttentionBackendBase):
-    """Per-branch KV-cache BF16 FA2 backend for the DreamZero causal loop.
+    """Per-branch KV-cache BF16 attention backend for the DreamZero loop.
 
-    Owns every attention buffer; pointers are stable for the object's
-    lifetime and safe to bake into CUDA graphs (keep the backend alive
-    as long as any captured graph uses it).
+    cuDNN Hopper SDPA by default, vendored FA2 fallback (see module
+    docstring). Owns every attention buffer; pointers are stable for the
+    object's lifetime and safe to bake into CUDA graphs (keep the backend
+    alive as long as any captured graph uses it).
     """
 
     def __init__(self, spec: AttentionSpec, *, num_branches: int = 2) -> None:
@@ -147,23 +168,50 @@ class DreamzeroAttnBackend(AttentionBackendBase):
                         for _ in range(self.num_branches)]
         self._cv_img = [torch.zeros_like(self._ck_img[0])
                         for _ in range(self.num_branches)]
+        self._site_slabs = {
+            SITE_SELF: (self._sq, self._so, self._ck, self._cv),
+            SITE_CTXT: (self._cq, self._co, self._ck_txt, self._cv_txt),
+            SITE_CIMG: (self._cq, self._co2, self._ck_img, self._cv_img),
+        }
         # FA2 LSE scratch (fp32, rows rounded up to 128).
         lse_rows = ((self.max_q + 127) // 128) * 128
         self._lse = torch.zeros(1, self.num_heads_, lse_rows,
                                 dtype=torch.float32, device=dev)
+        self._attn_impl = self._select_impl()
 
         logger.info(
             "DreamzeroAttnBackend: L=%d %dh hd=%d branches=%d max_q=%d "
-            "max_kv=%d ctx=%d+%d slabs=%.2f GB",
+            "max_kv=%d ctx=%d+%d impl=%s slabs=%.2f GB",
             self.num_layers, self.num_heads_, self.head_dim_,
             self.num_branches, self.max_q, self.max_kv,
-            self.text_ctx, self.img_ctx,
+            self.text_ctx, self.img_ctx, self._attn_impl,
             (self._ck[0].numel() * 2 * self.num_branches
              + self._ck_txt[0].numel() * 2 * self.num_branches
              + self._ck_img[0].numel() * 2 * self.num_branches
              + self._sq.numel() * 5) * 2 / 2 ** 30)
 
     # ------------------------------------------------------------------
+
+    def _select_impl(self) -> str:
+        mode = _resolve_attn_mode(os.environ.get("FLASH_RT_DREAMZERO_ATTN"))
+        if mode == "fa2":
+            return "fa2"
+        try:
+            t = torch.zeros(1, self.num_heads_, 128, self.head_dim_,
+                            dtype=_BF16, device="cuda")
+            with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
+                F.scaled_dot_product_attention(t, t, t)
+            torch.cuda.synchronize()
+            return "cudnn"
+        except Exception as e:
+            if mode == "cudnn":
+                raise RuntimeError(
+                    "FLASH_RT_DREAMZERO_ATTN=cudnn but cuDNN SDPA is "
+                    f"unavailable: {e}") from e
+            logger.warning(
+                "cuDNN SDPA unavailable (%s); falling back to vendored FA2",
+                e)
+            return "fa2"
 
     def _check_layer(self, layer_idx: int) -> None:
         if not 0 <= layer_idx < self.num_layers:
@@ -217,6 +265,20 @@ class DreamzeroAttnBackend(AttentionBackendBase):
         ptrs = self.get_slot_ptrs(site, layer_idx, branch=branch)
         q, k, v, o = ptrs["Q"], ptrs["K"], ptrs["V"], ptrs["O"]
         r, hd = self.row, self.head_dim_
+        if self._attn_impl == "cudnn":
+            qs, osb, ksl, vsl = self._site_slabs[site]
+            nh = self.num_heads_
+            ks, vs = ksl[branch][layer_idx], vsl[branch][layer_idx]
+            q_t = qs[:q_seq].view(1, q_seq, nh, hd).transpose(1, 2)
+            k_t = ks[:kv_seq].view(1, kv_seq, nh, hd).transpose(1, 2)
+            v_t = vs[:kv_seq].view(1, kv_seq, nh, hd).transpose(1, 2)
+            with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
+                out = F.scaled_dot_product_attention(q_t, k_t, v_t,
+                                                     scale=self.scale)
+            # SDPA returns its own (1, nh, q, hd) tensor; one strided copy
+            # lands it in the shared O slab the o-proj GEMM reads by pointer.
+            osb[:q_seq].view(1, q_seq, nh, hd).transpose(1, 2).copy_(out)
+            return o
         self._fa2_fwd(
             q, k, v, o, self._lse.data_ptr(), 0, 0,
             batch=1, seqlen_q=q_seq, seqlen_k=kv_seq,

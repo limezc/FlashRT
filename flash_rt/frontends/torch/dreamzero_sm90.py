@@ -30,7 +30,7 @@ Scope split:
   equality, per-branch cross-attn K/V on source-embedding identity (text
   survives AR resets; CLIP K/V re-stage on every reset);
 * FlashRT owns the hot loop: the causal KV-cache self-attention (ONE
-  unmasked FA2 call per layer over [cached video, new video, register]),
+  unmasked attention call per layer over [cached video, new video, register]),
   both I2V cross-attentions (text 512 + CLIP 257, summed), adaLN FFNs,
   the video head and the action decoder. CFG combine and the UniPC step
   run eagerly between graph replays (the scheduler math is elementwise,
@@ -52,7 +52,8 @@ Usage::
 Numerics deltas vs the upstream BF16 reference (quantified in
 ``docs/dreamzero_sm90.md``): RoPE fp32 kernel vs float64 complex
 multiply, fused adaLN single-rounding vs upstream bf16 intermediates,
-cuBLASLt patchify GEMM vs cuDNN Conv3d, FA2 vs SDPA accumulation order,
+cuBLASLt patchify GEMM vs cuDNN Conv3d, cuDNN SDPA vs upstream SDPA
+accumulation order (vendored FA2 fallback differs likewise),
 3-row time-MLP GEMM vs the full-token GEMM (same per-row math).
 """
 

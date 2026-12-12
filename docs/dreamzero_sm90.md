@@ -11,7 +11,8 @@ and returns the (48, 32) normalized AgiBot action chunk.
 
 This binding is BF16 pointer-pipeline inference on Hopper: per-layer
 GEMMs through `bf16_nt_bias` (cuBLASLt TN, fp32 accumulate), the three
-attention sites through the vendored FA2 BF16 hdim128 forward, fused
+attention sites through cuDNN's Hopper-native SDPA (vendored FA2 BF16
+hdim128 fallback), fused
 adaLN / gate-residual / GELU elementwise kernels, a vectorized Triton
 RoPE apply (bit-exact with the prebuilt fused kernel), and sixteen
 captured CUDA graphs — 8 denoise (4 AR cache positions x 2 CFG
@@ -127,6 +128,16 @@ an eager context forward (4 GEMMs + 2 RMS norms per layer), re-run
 only when the source conditioning changes (text: per language; CLIP:
 per AR reset).
 
+Attention runs on cuDNN's Hopper-native SDPA by default
+(`FLASH_RT_DREAMZERO_ATTN=auto|cudnn|fa2` overrides): the vendored FA2
+instantiations are sm80-ISA kernels and plateau near 400 TFLOPS on
+H100, while cuDNN sustains ~700 at the deploy shapes (~1.8x per op).
+cuDNN is probed once at construction and falls back to the vendored
+FA2 when unavailable. cuDNN sums in a different order than FA2
+(per-op cosine ~0.999995); CUDA-graph replay stays bit-identical with
+eager, and the end-to-end deltas vs the upstream reference remain
+inside the same tolerance as the FA2 path (see the frontend docstring).
+
 Video state lives in the head's token layout: `(f h w)` tokens of 64
 features in `(ph, pw, c)` order — the exact inverse of upstream
 `CausalWanModel.unpatchify`. The Conv3d patch weight is permuted to
@@ -165,11 +176,14 @@ FLASH_RT_DREAMZERO_ROOT=<dreamzero checkout> \
     python benchmarks/dreamzero_sm90_validate.py \
     --checkpoint <ckpt>/DreamZero-AgiBot \
     --tokenizer <local umt5-xxl dir> --mode all
-python -m pytest tests/test_dreamzero_sm90_routing.py tests/test_sm90_routing.py -q
+python -m pytest tests/test_dreamzero_sm90_routing.py tests/test_sm90_routing.py \
+    tests/test_dreamzero_attn_cudnn.py -q
 ```
 
 The routing/spec/attention/launch-order/config-gate tests run without a
-GPU or checkpoint; the benchmark needs an H100 and the checkpoint.
+GPU or checkpoint; `test_dreamzero_attn_cudnn.py` (cuDNN-vs-FA2 parity,
+graph replay bit-exactness, impl override) skips without CUDA; the
+benchmark needs an H100 and the checkpoint.
 
 ## Attribution
 

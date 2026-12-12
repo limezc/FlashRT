@@ -30,7 +30,10 @@ No GPU, checkpoint or kernel build is needed. What this file protects:
     is off, cache-offset advance identical) and the position-only RoPE
     table cache (built once per shape, copied thereafter);
   * the vectorized RoPE wrapper routes unsupported call shapes to the
-    prebuilt kernel and delegates every other fvk kernel unchanged.
+    prebuilt kernel and delegates every other fvk kernel unchanged;
+  * attention impl selection: cuDNN Hopper SDPA by default with the
+    vendored FA2 as fallback, ``FLASH_RT_DREAMZERO_ATTN`` override
+    (GPU parity/graph tests live in test_dreamzero_attn_cudnn.py).
 """
 
 from __future__ import annotations
@@ -658,3 +661,17 @@ def test_wrap_fvk_delegates_non_rope_kernels():
         assert wrapped.rope_apply_bf16_to_bf16 is not fvk.rope_apply_bf16_to_bf16
     else:
         assert wrapped is fvk
+
+# ── attention impl selection (cuDNN default, FA2 fallback) ───────────
+
+
+def test_attn_mode_resolution():
+    from flash_rt.hardware.rtx.attn_backend_dreamzero import (
+        _resolve_attn_mode,
+    )
+    assert _resolve_attn_mode(None) == "auto"
+    assert _resolve_attn_mode("auto") == "auto"
+    assert _resolve_attn_mode("CUDNN") == "cudnn"
+    assert _resolve_attn_mode("fa2") == "fa2"
+    with pytest.raises(ValueError):
+        _resolve_attn_mode("flash3")

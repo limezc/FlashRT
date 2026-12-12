@@ -17,7 +17,7 @@ Architecture (adapted from DreamZero, Apache-2.0:
   register K/V ride the slab tail and are overwritten by the next
   prefill. Denoised video never enters the cache.
 * per layer: adaLN self-attn + gated residual, I2V cross-attn (text 512
-  + CLIP 257, two unmasked FA2 calls SUMMED before o) + plain residual,
+  + CLIP 257, two unmasked attention calls SUMMED before o) + plain residual,
   adaLN FFN + gated residual.
 * video latent stays in TOKEN layout (1760, 64) for the whole loop:
   patchify is a GEMM over the 36-channel [x; y] concat (144 features in
