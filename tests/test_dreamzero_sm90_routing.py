@@ -25,7 +25,12 @@ No GPU, checkpoint or kernel build is needed. What this file protects:
     config drift) before any weight is read;
   * conditioning memoization: partial context K/V staging, prompt-cache
     hit/invalidation on exact token equality, raw-register copies, and
-    calibrate walking the full AR cycle so all graphs are captured.
+    calibrate walking the full AR cycle so all graphs are captured;
+  * prefill graph dispatch (replay when captured, eager when graph mode
+    is off, cache-offset advance identical) and the position-only RoPE
+    table cache (built once per shape, copied thereafter);
+  * the vectorized RoPE wrapper routes unsupported call shapes to the
+    prebuilt kernel and delegates every other fvk kernel unchanged.
 """
 
 from __future__ import annotations
@@ -533,3 +538,123 @@ def test_calibrate_walks_full_ar_cycle_in_graph_mode():
     seen.clear()
     fe.calibrate({"o": 1})
     assert len(seen) == 1
+
+
+# ── prefill graph capture + position-only staging caches ─────────────
+
+
+def _prefill_frontend(graphs):
+    fe = _bare_frontend()
+    fe.use_cuda_graph = True
+    fe._prefill_graphs = graphs
+    fe._cache_rows = [0, 0]
+    fe._x_tok = torch.zeros(VT, 64)
+    fe._y_tok = torch.zeros(VT, 80)
+    fe._stage_constants = lambda *a: None
+    calls = []
+
+    def run(vid_rows, cache_rows, reg_rows, branch, graph=None):
+        calls.append((vid_rows, cache_rows, reg_rows, branch, graph))
+
+    fe._run_forward = run
+    return fe, calls
+
+
+def test_prefill_replays_captured_graphs_and_advances_cache():
+    fe, calls = _prefill_frontend({(FT, 0): ["G0", "G1"]})
+    ref = torch.zeros(1, 16, 1, 44, 80)
+    y = torch.zeros(1, 20, 1, 44, 80)
+    fe._prefill(ref, y, 0, 1)
+    assert calls == [(FT, 0, 0, 0, "G0"), (FT, 0, 0, 1, "G1")]
+    assert fe._cache_rows == [FT, FT]
+
+
+def test_prefill_runs_eager_when_graph_mode_off():
+    fe, calls = _prefill_frontend({(FT, 0): ["G0", "G1"]})
+    fe.use_cuda_graph = False
+    ref = torch.zeros(1, 16, 1, 44, 80)
+    y = torch.zeros(1, 20, 1, 44, 80)
+    fe._prefill(ref, y, 0, 1)
+    assert calls == [(FT, 0, 0, 0, None), (FT, 0, 0, 1, None)]
+    assert fe._cache_rows == [FT, FT]
+
+
+def test_ensure_prefill_graphs_skips_cached_shape_and_eager_mode():
+    # Both guards must return before touching CUDA (CPU-only test).
+    fe, _ = _prefill_frontend({(FT, 0): ["G0", "G1"]})
+    fe._ensure_prefill_graphs(FT, 0)          # already captured
+    fe.use_cuda_graph = False
+    fe._prefill_graphs = {}
+    fe._ensure_prefill_graphs(FT, 0)          # eager mode: no capture
+    assert fe._prefill_graphs == {}
+
+
+def test_stage_rope_cache_reuses_position_tables(monkeypatch):
+    fe = _bare_frontend()
+    fe._rope_cache = {}
+    fe._rope_re = torch.zeros(QT, 64)
+    fe._rope_im = torch.zeros(QT, 64)
+    g = torch.Generator().manual_seed(7)
+    pol = lambda *s: torch.polar(torch.rand(*s, generator=g),
+                                 torch.rand(*s, generator=g))
+    fe._freqs = [pol(1024, 22), pol(1024, 21), pol(1024, 21)]
+    fe._freqs_action = pol(1024 * 10, 64)
+    fe._freqs_state = pol(1024, 64)
+
+    import flash_rt.frontends.torch.dreamzero_sm90 as fm
+    cats = []
+    orig_cat = torch.cat
+
+    def counting_cat(*a, **k):
+        cats.append(1)
+        return orig_cat(*a, **k)
+
+    monkeypatch.setattr(fm.torch, "cat", counting_cat)
+    fe._stage_rope(1, VT, REG)
+    n_build = len(cats)
+    assert n_build > 0
+    re0, im0 = fe._rope_re.clone(), fe._rope_im.clone()
+    fe._stage_rope(1, VT, REG)                # same position: cache hit
+    assert len(cats) == n_build
+    assert torch.equal(fe._rope_re, re0) and torch.equal(fe._rope_im, im0)
+    fe._stage_rope(3, VT, REG)                # new position: rebuild
+    assert len(cats) > n_build
+    assert set(fe._rope_cache) == {(1, VT, REG), (3, VT, REG)}
+
+
+# ── vectorized RoPE wrapper (Triton) fallback routing ────────────────
+
+
+class _FakeFvk:
+    def __init__(self):
+        self.rope_calls = []
+        self.other = object()
+
+    def rope_apply_bf16_to_bf16(self, *args):
+        self.rope_calls.append(args)
+
+
+def test_rope_wrapper_falls_back_for_unsupported_shapes():
+    from flash_rt.models.dreamzero._rope_triton import make_rope_apply
+    fvk = _FakeFvk()
+    rope = make_rope_apply(fvk)
+    # out-of-place, B>1, seq_len<T, head_dim!=128 all route to the
+    # prebuilt binding regardless of whether Triton is installed.
+    rope(1, 2, 3, 4, 1, 16, 40, 128, 16, 0)          # in != out
+    rope(1, 2, 3, 1, 2, 16, 40, 128, 16, 0)          # B = 2
+    rope(1, 2, 3, 1, 1, 16, 40, 128, 8, 0)           # seq_len < T
+    rope(1, 2, 3, 1, 1, 16, 40, 64, 16, 0)           # head_dim 64
+    assert len(fvk.rope_calls) == 4
+    assert fvk.rope_calls[0] == (1, 2, 3, 4, 1, 16, 40, 128, 16, 0)
+
+
+def test_wrap_fvk_delegates_non_rope_kernels():
+    from flash_rt.models.dreamzero._rope_triton import _HAS_TRITON, wrap_fvk
+    fvk = _FakeFvk()
+    wrapped = wrap_fvk(fvk)
+    if _HAS_TRITON:
+        assert wrapped is not fvk
+        assert wrapped.other is fvk.other
+        assert wrapped.rope_apply_bf16_to_bf16 is not fvk.rope_apply_bf16_to_bf16
+    else:
+        assert wrapped is fvk

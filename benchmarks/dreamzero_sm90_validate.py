@@ -185,6 +185,7 @@ def first_light(ckpt: str, tokenizer: str) -> dict:
            "frontend": cls.__name__, "load_seconds": fe._load_seconds,
            "warmup_infer_ms": out0["_timing"]["total_ms"],
            "graphs_captured": len(fe._graphs),
+           "prefill_graphs_captured": len(fe._prefill_graphs),
            "actions_shape": list(out0["actions"].shape),
            "wall_seconds": time.perf_counter() - t0,
            "peak_mem_GiB": torch.cuda.max_memory_allocated() / 2**30,

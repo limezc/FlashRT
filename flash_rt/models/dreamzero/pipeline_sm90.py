@@ -2,8 +2,10 @@
 
 One module-level pointer function per forward, CUDA-graph safe (no torch
 ops, no allocation, no sync inside). The frontend captures one graph per
-(AR cache position x CFG branch) — 8 graphs — and replays them inside the
-16-step UniPC loop; prefills run eagerly through the same function.
+(AR position x CFG branch) for both the denoise forwards (8 graphs,
+replayed inside the 16-step UniPC loop) and the prefills (8 graphs over
+the 4 static prefill shapes); the same function also runs eagerly when
+graph mode is off.
 
 Architecture (adapted from DreamZero, Apache-2.0:
 ``groot/vla/model/dreamzero/modules/wan_video_dit_action_casual_chunk.py``):

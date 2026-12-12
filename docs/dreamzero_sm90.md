@@ -12,8 +12,10 @@ and returns the (48, 32) normalized AgiBot action chunk.
 This binding is BF16 pointer-pipeline inference on Hopper: per-layer
 GEMMs through `bf16_nt_bias` (cuBLASLt TN, fp32 accumulate), the three
 attention sites through the vendored FA2 BF16 hdim128 forward, fused
-adaLN / gate-residual / RoPE / GELU elementwise kernels, and eight
-captured CUDA graphs (4 AR cache positions x 2 CFG branches). Text
+adaLN / gate-residual / GELU elementwise kernels, a vectorized Triton
+RoPE apply (bit-exact with the prebuilt fused kernel), and sixteen
+captured CUDA graphs — 8 denoise (4 AR cache positions x 2 CFG
+branches) + 8 prefill (4 static prefill shapes x 2 branches). Text
 encoding (umT5-xxl), CLIP image encode, the Wan2.1 VAE encode, the eval
 transform chain and the UniPC scheduler stay on the upstream DreamZero
 modules (Apache-2.0); the DiT denoising loop does not.
@@ -95,9 +97,12 @@ actions = out["actions"]                  # (48, 32) normalized action chunk
 `infer(seed=...)` overrides the noise seed (default 1140);
 `use_cuda_graph=False` runs the identical pointer pipeline eagerly.
 `calibrate(observation)` warms the kernels and captures ALL graphs by
-walking one full AR cycle (4 infers, start frames 1/3/5/7). Graphs are
-keyed by AR cache position (880/2640/4400/6160 rows) and captured
-lazily on first use if not calibrated; prefills always run eagerly.
+walking one full AR cycle (4 infers, start frames 1/3/5/7). Denoise
+graphs are keyed by AR cache position (880/2640/4400/6160 rows),
+prefill graphs by (vid_rows, cache_rows) — (880, 0), (1760, 880),
+(1760, 2640), (1760, 4400) — both captured lazily on first use if not
+calibrated. Prefill replays write the KV cache exactly like the eager
+path; the cache offset advances identically.
 The frontend carries AR state across calls (start frame, KV cache,
 CLIP features, first-frame latents) exactly like the upstream policy
 head; a language change, a 1-frame window, or reaching local_attn_size
@@ -135,11 +140,19 @@ CPU). CategorySpecificLinear `bmm` weights fold to `F.linear` layout
 Per-step time conditioning (sinusoidal -> MLP -> modulation) is
 precomputed eagerly on the spec weights in the upstream op order; only
 3 distinct token timesteps exist (video / action / state=action), so
-every adaLN / gate runs as three broadcast ranges. The hot loop is 40
-layers x (6 adaLN, 6 gated/plain residuals, 2 RoPE, 3 attention, 8
-GEMMs, 1 GELU) plus the head and the action decoder. CFG combine and
-the UniPC step run eagerly between graph replays (the scheduler math is
-elementwise, so the token layout is carried through it).
+every adaLN / gate runs as three broadcast ranges. The t=0 modulation
+used by every prefill and the position-only RoPE tables are cached
+bit-identically (built once per distinct shape, then copied). RoPE
+apply runs through a vectorized Triton kernel
+(`flash_rt/models/dreamzero/_rope_triton.py`, ~2.6 TB/s vs ~1.2 TB/s
+for the prebuilt scalar kernel) that reproduces the prebuilt kernel's
+fp32 FMA order and FTZ behavior bit-for-bit; it falls back to the
+prebuilt kernel when Triton is absent or the call shape differs. The
+hot loop is 40 layers x (6 adaLN, 6 gated/plain residuals, 2 RoPE,
+3 attention, 8 GEMMs, 1 GELU) plus the head and the action decoder.
+CFG combine and the UniPC step run eagerly between graph replays (the
+scheduler math is elementwise, so the token layout is carried through
+it).
 
 ## Readings
 

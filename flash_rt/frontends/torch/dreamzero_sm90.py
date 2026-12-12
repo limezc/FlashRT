@@ -4,9 +4,9 @@ One formal ``(model, hardware)`` integration: DreamZero-AgiBot (causal
 Wan2.1-I2V 14B joint video+action WAM, autoregressive chunked denoising)
 on H100 / SM90, BF16. The 16-step UniPC loop runs 8 DiT forwards per
 chunk as a native pointer pipeline
-(``flash_rt.models.dreamzero.pipeline_sm90``) captured into 8 CUDA graphs
-(4 AR cache positions x 2 CFG branches); prefills run eagerly through
-the same function.
+(``flash_rt.models.dreamzero.pipeline_sm90``) captured into 16 CUDA
+graphs: 8 denoise (4 AR cache positions x 2 CFG branches) + 8 prefill
+(4 prefill shapes x 2 branches).
 
 Licensing (hard gate, see ``docs/dreamzero_sm90.md``): this port loads
 ONLY the Apache-2.0 ``GEAR-Dreams/DreamZero-AgiBot`` checkpoint. The
@@ -184,7 +184,7 @@ def _ar_cache_rows(start_frame: int) -> int:
 
 
 class DreamzeroTorchFrontendRtxSm90:
-    """DreamZero-AgiBot on Hopper (SM90): BF16 causal WAM, 8 captured graphs.
+    """DreamZero-AgiBot on Hopper (SM90): BF16 causal WAM, 16 captured graphs.
 
     Args:
         checkpoint_dir: ``GEAR-Dreams/DreamZero-AgiBot`` directory
@@ -192,8 +192,9 @@ class DreamzeroTorchFrontendRtxSm90:
             + 10 safetensors shards + index).
         tokenizer_dir: local ``google/umt5-xxl`` tokenizer directory
             (Apache-2.0). Defaults to the HF repo id (needs network).
-        use_cuda_graph: capture the 8 position/branch graphs (default
-            True). False runs the identical pointer pipeline eagerly.
+        use_cuda_graph: capture the 16 position/branch graphs (8 denoise
+            + 8 prefill; default True). False runs the identical pointer
+            pipeline eagerly.
         seed: noise seed (upstream deploy default 1140).
         num_inference_steps: UniPC steps (upstream default 16).
         cfg_scale / sigma_shift: upstream deploy defaults 5.0 / 5.0.
@@ -234,6 +235,7 @@ class DreamzeroTorchFrontendRtxSm90:
         # hitting FailOnRecompileLimitHit across the 16-step schedule.
         torch._dynamo.config.cache_size_limit = 1000
         self._graphs: dict = {}
+        self._prefill_graphs: dict = {}
         self._timing: dict[str, float] = {}
         # AR state (mirrors upstream WANPolicyHead).
         self.current_start_frame = 0
@@ -249,6 +251,12 @@ class DreamzeroTorchFrontendRtxSm90:
         self._prompt_cache: Optional[tuple] = None
         self._ctx_txt_src: list = [None, None]
         self._ctx_img_src: list = [None, None]
+        # Position-only staging caches (bit-identical reuse): RoPE tables
+        # keyed by (start_frame, vid_rows, reg_rows); the t=0 modulation
+        # used by every prefill is computed once and copied thereafter.
+        self._rope_cache: dict = {}
+        self._mod_t0: Optional[torch.Tensor] = None
+        self._head_ss_t0: Optional[torch.Tensor] = None
 
         t0 = time.perf_counter()
         config = json.loads((self.checkpoint_dir / "config.json").read_text())
@@ -276,7 +284,8 @@ class DreamzeroTorchFrontendRtxSm90:
         self._allocate_buffers()
 
         import flash_rt.flash_rt_kernels as fvk
-        self._fvk = fvk
+        from flash_rt.models.dreamzero._rope_triton import wrap_fvk
+        self._fvk = wrap_fvk(fvk)
         self._gemm = fvk.GemmRunner()
         self.attn = DreamzeroAttnBackend(make_dreamzero_attention_spec())
         self._w = self._weight_ptrs()
@@ -564,11 +573,19 @@ class DreamzeroTorchFrontendRtxSm90:
         self._stage_rope(start_frame, vid_rows, reg_rows)
 
     def _stage_modulation(self, video_t: float, action_t: float) -> None:
-        """Timestep-dependent adaLN / head constants (per DiT step)."""
+        """Timestep-dependent adaLN / head constants (per DiT step).
+
+        The t=0 modulation used by every prefill is invariant: computed
+        once, then copied (bit-identical to a fresh recompute).
+        """
         from groot.vla.model.dreamzero.modules.wan2_1_submodule import (
             sinusoidal_embedding_1d,
         )
 
+        if video_t == 0.0 and action_t == 0.0 and self._mod_t0 is not None:
+            self._mod.copy_(self._mod_t0)
+            self._head_ss.copy_(self._head_ss_t0)
+            return
         rows = torch.tensor([video_t, action_t, action_t], dtype=_FP32,
                             device=self.device)
         emb = sinusoidal_embedding_1d(256, rows).to(_BF16)
@@ -578,27 +595,40 @@ class DreamzeroTorchFrontendRtxSm90:
                          self._tproj_b).view(3, 6, DIM)
         self._mod.copy_(self._mod_base.unsqueeze(1) + t_mod.unsqueeze(0))
         self._head_ss.copy_(self._head_mod.view(2, DIM) + e[0])
+        if video_t == 0.0 and action_t == 0.0:
+            self._mod_t0 = self._mod.clone()
+            self._head_ss_t0 = self._head_ss.clone()
 
     def _stage_rope(self, start_frame: int, vid_rows: int,
                     reg_rows: int) -> None:
         """RoPE tables: depend only on the AR position, not the timestep.
 
         Staged once per prefill / denoise loop instead of per DiT step.
+        The fp32 tables are position-only, so each distinct
+        (start_frame, vid_rows, reg_rows) is built once and cached;
+        staging is then two copies of bit-identical values.
         """
-        f = vid_rows // FT
-        f_f, h_f, w_f = self._freqs
-        freqs = torch.cat(
-            [f_f[start_frame:start_frame + f].view(f, 1, 1, -1).expand(f, _GRID_H, _GRID_W, -1),
-             h_f[:_GRID_H].view(1, _GRID_H, 1, -1).expand(f, _GRID_H, _GRID_W, -1),
-             w_f[:_GRID_W].view(1, 1, _GRID_W, -1).expand(f, _GRID_H, _GRID_W, -1)],
-            dim=-1).reshape(vid_rows, -1)
-        if reg_rows:
-            idx = (start_frame - 1) // 2
-            reg = torch.cat([self._freqs_action[idx * ACT:(idx + 1) * ACT],
-                             self._freqs_state[idx:idx + 1]], dim=0)
-            freqs = torch.cat([freqs, reg], dim=0)
-        self._rope_re[:vid_rows + reg_rows].copy_(freqs.real.to(_FP32))
-        self._rope_im[:vid_rows + reg_rows].copy_(freqs.imag.to(_FP32))
+        key = (start_frame, vid_rows, reg_rows)
+        cached = self._rope_cache.get(key)
+        if cached is None:
+            f = vid_rows // FT
+            f_f, h_f, w_f = self._freqs
+            freqs = torch.cat(
+                [f_f[start_frame:start_frame + f].view(f, 1, 1, -1).expand(f, _GRID_H, _GRID_W, -1),
+                 h_f[:_GRID_H].view(1, _GRID_H, 1, -1).expand(f, _GRID_H, _GRID_W, -1),
+                 w_f[:_GRID_W].view(1, 1, _GRID_W, -1).expand(f, _GRID_H, _GRID_W, -1)],
+                dim=-1).reshape(vid_rows, -1)
+            if reg_rows:
+                idx = (start_frame - 1) // 2
+                reg = torch.cat([self._freqs_action[idx * ACT:(idx + 1) * ACT],
+                                 self._freqs_state[idx:idx + 1]], dim=0)
+                freqs = torch.cat([freqs, reg], dim=0)
+            cached = (freqs.real.to(_FP32).contiguous(),
+                      freqs.imag.to(_FP32).contiguous())
+            self._rope_cache[key] = cached
+        n = vid_rows + reg_rows
+        self._rope_re[:n].copy_(cached[0])
+        self._rope_im[:n].copy_(cached[1])
 
     def _encode_action(self, action: torch.Tensor,
                        action_t: float) -> torch.Tensor:
@@ -666,6 +696,45 @@ class DreamzeroTorchFrontendRtxSm90:
         torch.cuda.synchronize()
         logger.info("captured 2 denoise graphs (cache_rows=%d)", cache_rows)
 
+    def _ensure_prefill_graphs(self, vid_rows: int, cache_rows: int) -> None:
+        """Capture the 2 branch prefill graphs for this shape (lazy).
+
+        Keys are (vid_rows, cache_rows): the 4 AR prefill shapes
+        (880, 0), (1760, 880), (1760, 2640), (1760, 4400). Both CFG
+        branches always share the same cache offset (they advance in
+        lockstep), so one key holds both branch graphs. Called after
+        the prefill inputs are staged, so the warm-up forwards compute
+        the real K/V; the replay rewrites the same slab rows, and the
+        cached rows below ``cache_rows`` are only read, never written.
+        """
+        key = (vid_rows, cache_rows)
+        if not self.use_cuda_graph or key in self._prefill_graphs:
+            return
+        torch.cuda.synchronize()
+        side = torch.cuda.Stream()
+        sh = side.cuda_stream
+        with torch.cuda.stream(side):
+            for _ in range(2):
+                for branch in (0, 1):
+                    dreamzero_step_forward(
+                        self._fvk, self._gemm, self._bufs, self._w, self.attn,
+                        vid_rows=vid_rows, cache_rows=cache_rows, reg_rows=0,
+                        branch=branch, stream=sh)
+        side.synchronize()
+        graphs = []
+        for branch in (0, 1):
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g, stream=side):
+                dreamzero_step_forward(
+                    self._fvk, self._gemm, self._bufs, self._w, self.attn,
+                    vid_rows=vid_rows, cache_rows=cache_rows, reg_rows=0,
+                    branch=branch, stream=sh)
+            graphs.append(g)
+        self._prefill_graphs[key] = graphs
+        torch.cuda.synchronize()
+        logger.info("captured 2 prefill graphs (vid_rows=%d cache_rows=%d)",
+                    vid_rows, cache_rows)
+
     def _run_forward(self, vid_rows: int, cache_rows: int, reg_rows: int,
                      branch: int, graph=None) -> None:
         if graph is not None:
@@ -709,8 +778,9 @@ class DreamzeroTorchFrontendRtxSm90:
         """Warm the kernels and capture ALL graphs: one full AR cycle.
 
         Four infers walk start frames 1/3/5/7, so every position/branch
-        graph is captured here instead of stalling the first real call at
-        each position (~1 s per lazy capture). Returns the last output.
+        denoise AND prefill graph is captured here instead of stalling
+        the first real call at each position (~1 s per lazy capture).
+        Returns the last output.
         """
         out = self.infer(observation)
         if self.use_cuda_graph:
@@ -803,7 +873,7 @@ class DreamzeroTorchFrontendRtxSm90:
             1, ACT, 32, generator=torch.Generator(self.device).manual_seed(sd),
             device=self.device, dtype=_BF16)
 
-        # ── prefills (eager, both branches; cache grows in the slab) ──
+        # ── prefills (both branches; cache grows in the slab) ──
         if start == 0:
             self._prefill(ref, self._ys[:, :, 0:1], 0, 1)
             start = 1
@@ -908,13 +978,23 @@ class DreamzeroTorchFrontendRtxSm90:
 
     @torch.no_grad()
     def _prefill(self, ref, y, start_frame, f) -> None:
-        """Eager t=0 prefill of ``f`` observation frames, both branches."""
+        """t=0 prefill of ``f`` observation frames, both CFG branches.
+
+        Graph-replayed when captured (the prefill shapes are static per
+        AR position); the KV-cache writes land in the same slab rows as
+        the eager path, and ``_cache_rows`` advances identically.
+        """
         vid_rows = f * FT
         self._x_tok[:vid_rows].copy_(_latent_to_tokens(ref)[0])
         self._y_tok[:vid_rows].copy_(_latent_to_tokens(y)[0])
         self._stage_constants(0.0, 0.0, start_frame, vid_rows, 0)
+        cache_rows = self._cache_rows[0]
+        self._ensure_prefill_graphs(vid_rows, cache_rows)
+        graphs = (self._prefill_graphs.get((vid_rows, cache_rows))
+                  if self.use_cuda_graph else None)
         for branch in (0, 1):
-            self._run_forward(vid_rows, self._cache_rows[branch], 0, branch)
+            self._run_forward(vid_rows, self._cache_rows[branch], 0, branch,
+                              graph=graphs[branch] if graphs else None)
             self._cache_rows[branch] += vid_rows
 
 
