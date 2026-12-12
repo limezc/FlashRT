@@ -130,13 +130,14 @@ per AR reset).
 
 Attention runs on cuDNN's Hopper-native SDPA by default
 (`FLASH_RT_DREAMZERO_ATTN=auto|cudnn|fa2` overrides): the vendored FA2
-instantiations are sm80-ISA kernels and plateau near 400 TFLOPS on
-H100, while cuDNN sustains ~700 at the deploy shapes (~1.8x per op).
-cuDNN is probed once at construction and falls back to the vendored
-FA2 when unavailable. cuDNN sums in a different order than FA2
-(per-op cosine ~0.999995); CUDA-graph replay stays bit-identical with
-eager, and the end-to-end deltas vs the upstream reference remain
-inside the same tolerance as the FA2 path (see the frontend docstring).
+instantiations are sm80-ISA kernels measuring ~290 TFLOPS at the deploy
+shapes, while cuDNN measures 536-545 TFLOPS (~1.8x per op; saved
+microbench at the deploy shapes). cuDNN is probed once at construction
+and falls back to the vendored FA2 when unavailable. cuDNN sums in a
+different order than FA2 (per-op cosine ~0.999995); CUDA-graph replay
+stays bit-identical with eager, and the end-to-end deltas vs the
+upstream reference remain inside the same tolerance as the FA2 path
+(see Readings below).
 
 Video state lives in the head's token layout: `(f h w)` tokens of 64
 features in `(ph, pw, c)` order — the exact inverse of upstream
@@ -167,7 +168,33 @@ it).
 
 ## Readings
 
-_Pending GPU validation on H100 (see `benchmarks/dreamzero_sm90_validate.py`)._
+Validated on a single idle NVIDIA H100 80GB HBM3 (driver 570.124.06,
+torch 2.8.0+cu128, CUDA 12.8), batch 1 at the validated 352x640 /
+33-frame contract, seeded synthetic observations, noise seed 1140.
+
+Numerics vs the upstream BF16 reference (cuDNN attention):
+
+| metric | reading |
+|---|---|
+| final normalized actions | cosine 0.999978, max abs 0.085938, mean abs 0.002051 |
+| video velocity (cond/uncond, all 8 DiT steps) | cosine 0.9984-0.99999 |
+| input video latents (step 0) | bit-exact (cosine 1.0) |
+| final actions, FA2 fallback | cosine 0.999982, max abs 0.042969, mean abs 0.002087 |
+| CUDA-graph replay vs eager | bit-identical (max abs 0.0; actions and video latents) |
+
+The pass bar is cosine >= 0.995 on final actions.
+
+Latency, same-session A/B (20 timed calls per mode, full-AR-cycle
+warm-up; FA2 baseline vs cuDNN attention):
+
+| mode | FA2 baseline | cuDNN | delta |
+|---|---|---|---|
+| CUDA graph total ms (median) | 2029.8 | 1841.1 | -9.3% |
+| eager total ms (median) | 2086.7 | 1946.5 | -6.7% |
+
+Peak memory 58.28 GiB, unchanged by the attention swap. Focused tests:
+147 passed (`tests/test_dreamzero_sm90_routing.py`,
+`tests/test_sm90_routing.py`, `tests/test_dreamzero_attn_cudnn.py`).
 
 ## Validation
 

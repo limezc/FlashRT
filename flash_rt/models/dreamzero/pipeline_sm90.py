@@ -1,7 +1,8 @@
 """FlashRT — DreamZero causal Wan DiT forward (H100 / SM90, BF16).
 
-One module-level pointer function per forward, CUDA-graph safe (no torch
-ops, no allocation, no sync inside). The frontend captures one graph per
+One module-level pointer function per forward, CUDA-graph safe (no
+sync inside; the cuDNN attention path allocates one output tensor per
+eager call, captured into the graph pool). The frontend captures one graph per
 (AR position x CFG branch) for both the denoise forwards (8 graphs,
 replayed inside the 16-step UniPC loop) and the prefills (8 graphs over
 the 4 static prefill shapes); the same function also runs eagerly when

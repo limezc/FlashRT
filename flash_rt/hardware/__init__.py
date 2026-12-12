@@ -325,8 +325,10 @@ _PIPELINE_MAP: dict[tuple[str, str, str], tuple[str, str]] = {
 
     # ── DreamZero-AgiBot (causal Wan2.1-I2V 14B joint video+action WAM) ──
     # H100 BF16 only: autoregressive chunked denoising with a KV-cache
-    # self-attention (ONE unmasked FA2 call per layer) + two I2V cross
-    # attentions; 8 CUDA graphs (4 cache positions x 2 CFG branches).
+    # self-attention (ONE unmasked attention call per layer; cuDNN Hopper
+    # SDPA by default, vendored FA2 fallback) + two I2V cross attentions;
+    # 16 CUDA graphs (8 denoise: 4 cache positions x 2 CFG branches;
+    # 8 prefill: 4 static shapes x 2 branches).
     # Apache-2.0 AgiBot checkpoint only (DROID is CC-BY-NC, gated off).
     # See docs/dreamzero_sm90.md.
     ("dreamzero", "torch", "rtx_sm90"):

@@ -34,13 +34,17 @@ per-layer per-branch, computed once per call by
 
 All sites: MHA 40 heads x 128, non-causal, scale 128**-0.5. Attention
 runs on cuDNN's Hopper-native SDPA by default: the vendored FA2
-instantiations are sm80-ISA kernels and plateau near 400 TFLOPS on H100,
-while cuDNN sustains ~700 at the deploy shapes. The vendored FA2
+instantiations are sm80-ISA kernels measuring ~290 TFLOPS at the deploy
+shapes, while cuDNN measures 536-545 TFLOPS (~1.8x per op; saved
+microbench at the deploy shapes). The vendored FA2
 ``fwd_bf16`` remains as the fallback when cuDNN SDPA is unavailable;
 ``FLASH_RT_DREAMZERO_ATTN=auto|cudnn|fa2`` overrides the choice (``auto``
-probes cuDNN once at construction). cuDNN sums in a different order than
+probes cuDNN once at construction). The cuDNN path always runs on
+torch's current stream; the ``stream`` argument is honored only by the
+FA2 fallback (every frontend call site passes the current stream).
+cuDNN sums in a different order than
 FA2 (per-op cosine ~0.999995); the end-to-end deltas vs the upstream
-reference are quantified in the frontend docstring. Cache semantics
+reference are quantified in ``docs/dreamzero_sm90.md``. Cache semantics
 adapted from DreamZero (Apache-2.0)
 ``groot/vla/model/dreamzero/modules/wan_video_dit_action_casual_chunk.py``
 (``CausalWanSelfAttention`` kv_cache branch).
